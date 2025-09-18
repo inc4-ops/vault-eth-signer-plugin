@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/hashicorp/go-hclog"
@@ -16,6 +18,97 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/core/types"
 )
+
+// validateKeyName validates that the key name follows security best practices
+func validateKeyName(name string) error {
+	if name == "" {
+		return errors.New("key name cannot be empty")
+	}
+	if len(name) > 64 {
+		return errors.New("key name too long (max 64 characters)")
+	}
+	// Only allow alphanumeric characters, hyphens, and underscores
+	matched, _ := regexp.MatchString("^[a-zA-Z0-9_-]+$", name)
+	if !matched {
+		return errors.New("key name contains invalid characters (only alphanumeric, hyphens, and underscores allowed)")
+	}
+	return nil
+}
+
+// validatePrivateKey validates that the private key is cryptographically valid
+func validatePrivateKey(privateKeyBytes []byte) error {
+	if len(privateKeyBytes) != 32 {
+		return fmt.Errorf("invalid private key length: expected 32 bytes, got %d", len(privateKeyBytes))
+	}
+	
+	// Check that the private key is not zero
+	allZero := true
+	for _, b := range privateKeyBytes {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return errors.New("private key cannot be all zeros")
+	}
+	
+	// Check that the private key is within the valid range for secp256k1
+	privateKeyBigInt := new(big.Int).SetBytes(privateKeyBytes)
+	// secp256k1 curve order
+	secp256k1Order := crypto.S256().Params().N
+	if privateKeyBigInt.Cmp(secp256k1Order) >= 0 {
+		return errors.New("private key exceeds secp256k1 curve order")
+	}
+	
+	// Try to convert to ECDSA to ensure it's valid
+	_, err := crypto.ToECDSA(privateKeyBytes)
+	if err != nil {
+		return fmt.Errorf("invalid private key: %w", err)
+	}
+	
+	return nil
+}
+
+// validateTransactionInput validates transaction input parameters
+func validateTransactionInput(rawTxHex, keyName string) error {
+	if keyName == "" {
+		return errors.New("key name cannot be empty")
+	}
+	if err := validateKeyName(keyName); err != nil {
+		return fmt.Errorf("invalid key name: %w", err)
+	}
+	
+	if rawTxHex == "" {
+		return errors.New("raw transaction cannot be empty")
+	}
+	
+	// Check for reasonable transaction size limits (typical Ethereum tx is < 100KB)
+	if len(rawTxHex) > 200000 { // ~100KB in hex
+		return errors.New("transaction too large")
+	}
+	
+	// Validate hex encoding
+	cleanHex := strings.TrimPrefix(rawTxHex, "0x")
+	if len(cleanHex)%2 != 0 {
+		return errors.New("invalid hex encoding: odd length")
+	}
+	
+	if _, err := hex.DecodeString(cleanHex); err != nil {
+		return fmt.Errorf("invalid hex encoding: %w", err)
+	}
+	
+	return nil
+}
+
+// sanitizeError removes sensitive information from error messages
+func sanitizeError(err error, message string) error {
+	if err == nil {
+		return nil
+	}
+	// Log the original error for debugging but return a sanitized version
+	return fmt.Errorf("%s: operation failed", message)
+}
 
 type backend struct {
 	*framework.Backend
@@ -78,10 +171,24 @@ func (b *backend) pathKeys() *framework.Path {
 func (b *backend) handleExistenceCheck(ctx context.Context, req *logical.Request, data *framework.FieldData) (bool, error) {
 	b.logger.Debug("handleExistenceCheck called", "path", req.Path)
 	
-	name := data.Get("name").(string)
-	entry, err := req.Storage.Get(ctx, "keys/"+name)
+	name, ok := data.GetOk("name")
+	if !ok {
+		return false, errors.New("name not provided")
+	}
+	
+	nameStr, ok := name.(string)
+	if !ok {
+		return false, errors.New("name must be a string")
+	}
+	
+	if err := validateKeyName(nameStr); err != nil {
+		return false, fmt.Errorf("invalid key name: %w", err)
+	}
+	
+	entry, err := req.Storage.Get(ctx, "keys/"+nameStr)
 	if err != nil {
-		return false, fmt.Errorf("error checking if key exists: %w", err)
+		b.logger.Error("Error checking if key exists", "error", err)
+		return false, sanitizeError(err, "failed to check key existence")
 	}
 
 	return entry != nil, nil
@@ -95,17 +202,32 @@ func (b *backend) handleKeyCreate(ctx context.Context, req *logical.Request, dat
 		b.logger.Error("name not provided")
 		return nil, errors.New("name not provided")
 	}
-	b.logger.Debug("Name received", "name", name)
+	
+	nameStr, ok := name.(string)
+	if !ok {
+		b.logger.Error("name must be a string")
+		return nil, errors.New("name must be a string")
+	}
+
+	if err := validateKeyName(nameStr); err != nil {
+		b.logger.Error("Invalid key name", "error", err)
+		return nil, err
+	}
 
 	privateKey, ok := data.GetOk("private_key")
 	if !ok {
 		b.logger.Error("private_key not provided")
 		return nil, errors.New("private_key not provided")
 	}
-	b.logger.Debug("Private key received", "key_length", len(privateKey.(string)))
+	
+	privateKeyStr, ok := privateKey.(string)
+	if !ok {
+		b.logger.Error("private_key must be a string")
+		return nil, errors.New("private_key must be a string")
+	}
 
 	// Remove '0x' prefix if present
-	privateKeyStr := strings.TrimPrefix(privateKey.(string), "0x")
+	privateKeyStr = strings.TrimPrefix(privateKeyStr, "0x")
 
 	// Validate private key format
 	privateKeyBytes, err := hex.DecodeString(privateKeyStr)
@@ -114,24 +236,24 @@ func (b *backend) handleKeyCreate(ctx context.Context, req *logical.Request, dat
 		return nil, fmt.Errorf("invalid private key format: %w", err)
 	}
 
-	// Ensure the private key is 32 bytes long
-	if len(privateKeyBytes) != 32 {
-		b.logger.Error("Invalid private key length", "length", len(privateKeyBytes))
-		return nil, fmt.Errorf("invalid private key length: expected 32 bytes, got %d", len(privateKeyBytes))
+	// Comprehensive private key validation
+	if err := validatePrivateKey(privateKeyBytes); err != nil {
+		b.logger.Error("Private key validation failed", "error", err)
+		return nil, err
 	}
 
 	// Store the private key
 	entry := &logical.StorageEntry{
-		Key:   "keys/" + name.(string),
+		Key:   "keys/" + nameStr,
 		Value: privateKeyBytes,
 	}
 
 	if err := req.Storage.Put(ctx, entry); err != nil {
 		b.logger.Error("Failed to store private key", "error", err)
-		return nil, fmt.Errorf("failed to store private key: %w", err)
+		return nil, sanitizeError(err, "failed to store key")
 	}
 
-	b.logger.Info("Successfully stored private key", "name", name)
+	b.logger.Info("Successfully stored private key", "name", nameStr)
 
 	return &logical.Response{
 		Data: map[string]interface{}{
@@ -143,23 +265,35 @@ func (b *backend) handleKeyCreate(ctx context.Context, req *logical.Request, dat
 func (b *backend) handleKeyRead(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
     b.logger.Debug("handleKeyRead called", "path", req.Path)
 
-    name := data.Get("name").(string)
+    name, ok := data.GetOk("name")
+    if !ok {
+        return nil, errors.New("name not provided")
+    }
+    
+    nameStr, ok := name.(string)
+    if !ok {
+        return nil, errors.New("name must be a string")
+    }
 
-    entry, err := req.Storage.Get(ctx, "keys/"+name)
+    if err := validateKeyName(nameStr); err != nil {
+        return nil, fmt.Errorf("invalid key name: %w", err)
+    }
+
+    entry, err := req.Storage.Get(ctx, "keys/"+nameStr)
     if err != nil {
         b.logger.Error("Failed to retrieve key", "error", err)
-        return nil, fmt.Errorf("failed to retrieve key: %w", err)
+        return nil, sanitizeError(err, "failed to retrieve key")
     }
     if entry == nil {
         return nil, nil
     }
 
-    // Return metadata only
+    // Return metadata only - never expose the actual private key
     return &logical.Response{
         Data: map[string]interface{}{
-            "name":       name,
+            "name":       nameStr,
             "key_exists": true,
-            "key_length": len(entry.Value),
+            // Removed key_length to avoid information leakage
         },
     }, nil
 }
@@ -188,8 +322,30 @@ func (b *backend) pathSignTransaction() *framework.Path {
 }
 
 func (b *backend) signTransaction(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
-	rawTxHex := data.Get("raw_transaction").(string)
-	keyName := data.Get("key_name").(string)
+	// Safe type assertions with validation
+	rawTxData, ok := data.GetOk("raw_transaction")
+	if !ok {
+		return nil, errors.New("raw_transaction not provided")
+	}
+	rawTxHex, ok := rawTxData.(string)
+	if !ok {
+		return nil, errors.New("raw_transaction must be a string")
+	}
+
+	keyNameData, ok := data.GetOk("key_name")
+	if !ok {
+		return nil, errors.New("key_name not provided")
+	}
+	keyName, ok := keyNameData.(string)
+	if !ok {
+		return nil, errors.New("key_name must be a string")
+	}
+
+	// Validate inputs
+	if err := validateTransactionInput(rawTxHex, keyName); err != nil {
+		b.logger.Error("Invalid transaction input", "error", err)
+		return nil, err
+	}
 
 	// Remove '0x' prefix if present
 	rawTxHex = strings.TrimPrefix(rawTxHex, "0x")
@@ -197,15 +353,23 @@ func (b *backend) signTransaction(ctx context.Context, req *logical.Request, dat
 	// Retrieve the private key
 	entry, err := req.Storage.Get(ctx, "keys/"+keyName)
 	if err != nil {
-		return nil, fmt.Errorf("error retrieving key: %w", err)
+		b.logger.Error("Error retrieving key", "error", err)
+		return nil, sanitizeError(err, "failed to retrieve key")
 	}
 	if entry == nil {
 		return nil, errors.New("key not found")
 	}
 
+	// Validate stored private key before use
+	if err := validatePrivateKey(entry.Value); err != nil {
+		b.logger.Error("Stored private key validation failed", "error", err)
+		return nil, sanitizeError(err, "invalid stored key")
+	}
+
 	privateKeyECDSA, err := crypto.ToECDSA(entry.Value)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing private key: %w", err)
+		b.logger.Error("Error parsing private key", "error", err)
+		return nil, sanitizeError(err, "failed to parse key")
 	}
 
 	// Decode the raw transaction
@@ -222,33 +386,97 @@ func (b *backend) signTransaction(ctx context.Context, req *logical.Request, dat
 		return nil, fmt.Errorf("error unmarshalling transaction: %w", err)
 	}
 
-	// Sign the transaction
-	// Note: We're using HomesteadSigner here as in your example.
-	// You might want to use a different signer based on your requirements.
-	signer := types.HomesteadSigner{}
+	// Validate transaction structure
+	if err := b.validateTransaction(tx); err != nil {
+		b.logger.Error("Transaction validation failed", "error", err)
+		return nil, err
+	}
+
+	// Use London signer (EIP-1559) or Legacy signer based on transaction type
+	// This is more secure than the deprecated HomesteadSigner
+	var signer types.Signer
+	chainID := tx.ChainId()
+	if chainID == nil {
+		// For legacy transactions without chain ID, use homestead signer
+		// but this should be discouraged in production
+		signer = types.HomesteadSigner{}
+		b.logger.Warn("Using HomesteadSigner for transaction without chain ID - consider using EIP-155")
+	} else {
+		// Use the appropriate signer based on the transaction type
+		if tx.Type() == types.DynamicFeeTxType {
+			signer = types.NewLondonSigner(chainID)
+		} else {
+			signer = types.NewEIP155Signer(chainID)
+		}
+	}
+
 	signedTx, err := types.SignTx(tx, signer, privateKeyECDSA)
 	if err != nil {
 		b.logger.Error("Failed to sign transaction", "error", err)
-		return nil, fmt.Errorf("error signing transaction: %w", err)
+		return nil, sanitizeError(err, "transaction signing failed")
 	}
 
 	// Serialize the signed transaction
 	signedTxBytes, err := signedTx.MarshalBinary()
 	if err != nil {
 		b.logger.Error("Failed to marshal signed transaction", "error", err)
-		return nil, fmt.Errorf("error encoding signed transaction: %w", err)
+		return nil, sanitizeError(err, "failed to encode signed transaction")
 	}
 
 	b.logger.Info("Transaction signed successfully", 
 		"type", signedTx.Type(),
-		"hash", signedTx.Hash().Hex())
+		"hash", signedTx.Hash().Hex(),
+		"chainId", signedTx.ChainId())
 
 	// Return the signed transaction
 	return &logical.Response{
 		Data: map[string]interface{}{
 			"signed_transaction": "0x" + hex.EncodeToString(signedTxBytes),
+			"transaction_hash":   signedTx.Hash().Hex(),
 		},
 	}, nil
+}
+
+// validateTransaction performs basic security validation on the transaction
+func (b *backend) validateTransaction(tx *types.Transaction) error {
+	// Check for reasonable gas limits to prevent potential DoS
+	if tx.Gas() > 50000000 { // 50M gas limit
+		return errors.New("gas limit too high")
+	}
+
+	// Check for reasonable gas price (prevent extremely high fees)
+	if tx.GasPrice() != nil && tx.GasPrice().Cmp(big.NewInt(1000000000000000)) > 0 { // 1000 Gwei
+		return errors.New("gas price too high")
+	}
+
+	// Check for reasonable gas tip cap and fee cap for EIP-1559 transactions
+	if tx.Type() == types.DynamicFeeTxType {
+		if tx.GasTipCap() != nil && tx.GasTipCap().Cmp(big.NewInt(100000000000)) > 0 { // 100 Gwei
+			return errors.New("gas tip cap too high")
+		}
+		if tx.GasFeeCap() != nil && tx.GasFeeCap().Cmp(big.NewInt(1000000000000)) > 0 { // 1000 Gwei
+			return errors.New("gas fee cap too high")
+		}
+	}
+
+	// Validate value is not negative (should not happen with *big.Int but safety check)
+	if tx.Value() != nil && tx.Value().Sign() < 0 {
+		return errors.New("transaction value cannot be negative")
+	}
+
+	// Check for reasonable transaction value (prevent accidental large transfers)
+	maxValue := new(big.Int).Mul(big.NewInt(1000), big.NewInt(1e18)) // 1000 ETH
+	if tx.Value() != nil && tx.Value().Cmp(maxValue) > 0 {
+		b.logger.Warn("Large transaction value detected", "value", tx.Value().String())
+		// Don't reject, just warn, as this might be legitimate
+	}
+
+	// Basic nonce validation
+	if tx.Nonce() > 1000000 { // Reasonable nonce limit
+		return errors.New("nonce too high")
+	}
+
+	return nil
 }
 
 func main() {
