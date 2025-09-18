@@ -35,6 +35,25 @@ func validateKeyName(name string) error {
 	return nil
 }
 
+// validateHexString validates that a string is valid hexadecimal
+func validateHexString(hexStr string) error {
+	// Remove 0x prefix if present
+	cleanHex := strings.TrimPrefix(hexStr, "0x")
+	
+	// Check if it's valid hex
+	matched, _ := regexp.MatchString("^[0-9a-fA-F]*$", cleanHex)
+	if !matched {
+		return errors.New("invalid hexadecimal characters")
+	}
+	
+	// Check if length is even (valid hex encoding)
+	if len(cleanHex)%2 != 0 {
+		return errors.New("invalid hex encoding: odd length")
+	}
+	
+	return nil
+}
+
 // validatePrivateKey validates that the private key is cryptographically valid
 func validatePrivateKey(privateKeyBytes []byte) error {
 	if len(privateKeyBytes) != 32 {
@@ -83,19 +102,15 @@ func validateTransactionInput(rawTxHex, keyName string) error {
 		return errors.New("raw transaction cannot be empty")
 	}
 	
+	// Validate hex format
+	if err := validateHexString(rawTxHex); err != nil {
+		return fmt.Errorf("invalid transaction hex: %w", err)
+	}
+	
 	// Check for reasonable transaction size limits (typical Ethereum tx is < 100KB)
-	if len(rawTxHex) > 200000 { // ~100KB in hex
-		return errors.New("transaction too large")
-	}
-	
-	// Validate hex encoding
 	cleanHex := strings.TrimPrefix(rawTxHex, "0x")
-	if len(cleanHex)%2 != 0 {
-		return errors.New("invalid hex encoding: odd length")
-	}
-	
-	if _, err := hex.DecodeString(cleanHex); err != nil {
-		return fmt.Errorf("invalid hex encoding: %w", err)
+	if len(cleanHex) > 200000 { // ~100KB in hex
+		return errors.New("transaction too large")
 	}
 	
 	return nil
@@ -144,27 +159,32 @@ func (b *backend) pathKeys() *framework.Path {
 		Fields: map[string]*framework.FieldSchema{
 			"name": {
 				Type:        framework.TypeString,
-				Description: "Name of the key",
+				Description: "Name of the key (alphanumeric, hyphens, and underscores only, max 64 chars)",
+				Required:    true,
 			},
 			"private_key": {
 				Type:        framework.TypeString,
-				Description: "Ethereum private key in hexadecimal format",
+				Description: "Ethereum private key in hexadecimal format (64 hex characters, optionally prefixed with 0x)",
+				Required:    true,
 			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.CreateOperation: &framework.PathOperation{
 				Callback: b.handleKeyCreate,
+				Summary:  "Create a new Ethereum private key",
 			},
 			logical.UpdateOperation: &framework.PathOperation{
 				Callback: b.handleKeyCreate,
+				Summary:  "Update an existing Ethereum private key",
 			},
 			logical.ReadOperation: &framework.PathOperation{
 				Callback: b.handleKeyRead,
+				Summary:  "Get metadata about a stored key (does not return the private key)",
 			},
 		},
 		ExistenceCheck: b.handleExistenceCheck,
-		HelpSynopsis:    "Manage Ethereum private keys",
-		HelpDescription: "Create, update, and read Ethereum private keys",
+		HelpSynopsis:    "Manage Ethereum private keys securely",
+		HelpDescription: "Create, update, and read Ethereum private keys. Private keys are stored encrypted and never returned in responses.",
 	}
 }
 
@@ -226,13 +246,17 @@ func (b *backend) handleKeyCreate(ctx context.Context, req *logical.Request, dat
 		return nil, errors.New("private_key must be a string")
 	}
 
-	// Remove '0x' prefix if present
-	privateKeyStr = strings.TrimPrefix(privateKeyStr, "0x")
+	// Validate hex format first
+	if err := validateHexString(privateKeyStr); err != nil {
+		b.logger.Error("Invalid private key hex format", "error", err)
+		return nil, fmt.Errorf("invalid private key format: %w", err)
+	}
 
-	// Validate private key format
+	// Remove '0x' prefix if present and decode
+	privateKeyStr = strings.TrimPrefix(privateKeyStr, "0x")
 	privateKeyBytes, err := hex.DecodeString(privateKeyStr)
 	if err != nil {
-		b.logger.Error("Invalid private key format", "error", err)
+		b.logger.Error("Failed to decode private key hex", "error", err)
 		return nil, fmt.Errorf("invalid private key format: %w", err)
 	}
 
@@ -304,20 +328,23 @@ func (b *backend) pathSignTransaction() *framework.Path {
 		Fields: map[string]*framework.FieldSchema{
 			"raw_transaction": {
 				Type:        framework.TypeString,
-				Description: "The raw transaction to sign",
+				Description: "The raw unsigned transaction in hexadecimal format (optionally prefixed with 0x)",
+				Required:    true,
 			},
 			"key_name": {
 				Type:        framework.TypeString,
-				Description: "The name of the key to use for signing",
+				Description: "The name of the stored private key to use for signing",
+				Required:    true,
 			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.UpdateOperation: &framework.PathOperation{
 				Callback: b.signTransaction,
+				Summary:  "Sign an Ethereum transaction using a stored private key",
 			},
 		},
-		HelpSynopsis:    "Sign an Ethereum transaction",
-		HelpDescription: "Sign an Ethereum transaction using a stored private key",
+		HelpSynopsis:    "Sign an Ethereum transaction securely",
+		HelpDescription: "Sign an Ethereum transaction using a stored private key. Supports both legacy and EIP-1559 transactions with automatic signer selection.",
 	}
 }
 
